@@ -28,6 +28,8 @@ from hybrid_tracker import HybridBallTracker
 DEBUG_LOG = False     # True：往终端打印每帧的来源和耗时
 DRAW_DEBUG = True     # True：在画面上叠加调用数字（候选框数、模板分、耗时）
 SHOW_FPS = False      # True：在画面右上角显示 FPS
+PRINT_FPS = True      # True：每秒打印一次 FPS、总帧数和识别来源统计
+FPS_PRINT_INTERVAL_MS = 1000
 USE_WEBRTC = True     # True：启动 WebRTC 图传，浏览器里远程看画面
 PRINT_PROTOCOL = False  # True：把 $BALL 协议帧打印到终端（调试串口协议时用）
 LENS_CORR_ENABLE = False  # True：启用镜头畸变矫正（广角镜头桶形畸变）
@@ -218,8 +220,18 @@ source_colors = {
     "G": image.Color.from_rgb(255, 140, 0),    # 全画面模板重定位（橙）
 }
 
+print(
+    "source legend: Y=green YOLO OK; T=yellow YOLO miss/template OK; "
+    "E=cyan enhanced YOLO; G=orange global template"
+)
+
 # 记录上一帧循环起点，用于计算整帧耗时和 FPS。
 last_loop_ms = time.ticks_ms()
+fps_window_start_ms = last_loop_ms
+fps_window_frames = 0
+total_frames = 0
+fps_window_detect_ms = 0.0
+fps_window_sources = {"Y": 0, "T": 0, "E": 0, "G": 0, "-": 0}
 
 
 # ============================== 主循环 ==============================
@@ -228,6 +240,8 @@ while not app.need_exit():
     loop_start_ms = time.ticks_ms()
     loop_cost_ms = loop_start_ms - last_loop_ms
     last_loop_ms = loop_start_ms
+    fps_window_frames += 1
+    total_frames += 1
 
     # ---- 读一帧原始图像 ----
     frame = cam.read()
@@ -243,6 +257,9 @@ while not app.need_exit():
     now_ms = time.ticks_ms()
     ball, debug = tracker.process(frame, now_ms)
     detect_cost_ms = time.ticks_ms() - detect_start_ms
+    fps_window_detect_ms += max(0, detect_cost_ms)
+    source_key = debug["source"]
+    fps_window_sources[source_key] = fps_window_sources.get(source_key, 0) + 1
 
     # ---- 叠加静态可视化元素 ----
     draw_installation_axis(frame)                       # 青色标定轴
@@ -395,6 +412,39 @@ while not app.need_exit():
             scale=1.0,
             thickness=1,
         )
+
+    # 每秒打印一次完整循环帧率和累计帧数。
+    if PRINT_FPS:
+        fps_window_elapsed_ms = loop_start_ms - fps_window_start_ms
+        if fps_window_elapsed_ms >= FPS_PRINT_INTERVAL_MS:
+            average_fps = (
+                fps_window_frames * 1000.0 / fps_window_elapsed_ms
+                if fps_window_elapsed_ms > 0
+                else 0.0
+            )
+            average_detect_ms = (
+                fps_window_detect_ms / fps_window_frames
+                if fps_window_frames > 0
+                else 0.0
+            )
+            print(
+                "FPS {:.1f} total_frames={} window_frames={} "
+                "detect_avg={:.1f}ms Y={} T={} E={} G={} lost={}".format(
+                    average_fps,
+                    total_frames,
+                    fps_window_frames,
+                    average_detect_ms,
+                    fps_window_sources.get("Y", 0),
+                    fps_window_sources.get("T", 0),
+                    fps_window_sources.get("E", 0),
+                    fps_window_sources.get("G", 0),
+                    fps_window_sources.get("-", 0),
+                )
+            )
+            fps_window_start_ms = loop_start_ms
+            fps_window_frames = 0
+            fps_window_detect_ms = 0.0
+            fps_window_sources = {"Y": 0, "T": 0, "E": 0, "G": 0, "-": 0}
 
     # 受 DEBUG_LOG 开关控制的终端日志。
     debug_print(
