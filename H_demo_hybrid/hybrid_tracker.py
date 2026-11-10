@@ -17,6 +17,13 @@ import math
 import cv2
 import numpy as np
 
+# 模块边界：
+#   - 输入是一张 MaixCAM 帧和单调递增的毫秒时间戳；
+#   - 输出是统一结果字典或 None，并附带只读调试统计；
+#   - 类内部保存跟踪历史，但不负责相机、显示、串口和厘米换算。
+# OpenCV 与 numpy 只在需要 CPU 图像处理时使用，NPU 推理仍由
+# 传入的 MaixPy detector 完成。修改阈值前应保留各来源的对比测试。
+
 
 def clamp(value, minimum=0.0, maximum=1.0):
     """把数值夹紧到 [minimum, maximum] 区间（越界时取边界值）。
@@ -40,6 +47,13 @@ class HybridBallTracker:
         - 模板 template：最近一次成功检测时截取的灰度小图，
           以及钢珠在模板内的偏移 template_ball_offset。
     """
+    # 状态机的简化视图：
+    #   未锁定 --Y>=acquire_confidence--> 已锁定
+    #   已锁定 --Y--> 正常跟踪
+    #   已锁定 --Y失败--> T -> E -> G（按各自频率尝试）
+    #   已锁定 --超过 reset_ms--> 清空状态并回到未锁定
+    # result["source"] 记录本帧最终采用的路径，debug 中则保留各路径
+    # 的中间统计，便于区分“没有候选”和“有候选但没通过门槛”。
 
     def __init__(self, detector, width, height):
         """初始化跟踪器。
@@ -49,6 +63,9 @@ class HybridBallTracker:
             width:    输入帧宽度（像素），即模型输入宽。
             height:   输入帧高度（像素），即模型输入高。
         """
+        # detector、width、height 在实例生命周期内视为只读依赖。
+        # width/height 必须与 detector.detect() 接收的帧尺寸一致，
+        # 否则搜索窗口、边界夹紧和模板裁剪都会使用错误坐标。
         self.detector = detector
         self.width = width
         self.height = height
@@ -67,6 +84,8 @@ class HybridBallTracker:
         # ---------------- 各补救策略的运行频率与判定阈值 ----------------
         # 低成本补救策略的运行频率。正常检测成功时不会执行它们。
         # 频率以"连续丢帧数 missing_frames"取模来控制：
+        # interval=1 表示每帧执行，interval=N 表示约每 N 个丢失帧
+        # 执行一次；具体相位由 process() 中的取模表达式决定。
         self.enhanced_retry_interval = 2     # 每丢 2 帧做 1 次亮度增强复检
         self.global_template_interval = 3    # 每丢 3 帧做 1 次全画面模板搜索
         self.template_refresh_interval = 5   # 正常跟踪时每 5 帧刷新一次模板
@@ -84,6 +103,8 @@ class HybridBallTracker:
         )
 
         # ---------------- 逐帧运行状态 ----------------
+        # 这些字段由 _commit() 或超时路径统一维护；调用方不应直接改写。
+        # 时间单位固定为毫秒，速度单位固定为像素/秒，坐标单位为像素。
         self.frame_index = 0        # 已处理的帧计数（用于取模控制刷新频率）
         self.missing_frames = 0     # 连续丢失帧数（成功一次即清零）
         self.last_result = None     # 最近一次成功结果字典（None = 尚未锁定目标）
@@ -111,6 +132,9 @@ class HybridBallTracker:
             - source:     来源标记；
             - class_id:   类别编号。
         """
+        # 此处做一次显式复制，避免把 detector 返回对象的可变引用
+        # 保存进跟踪状态。x/y/w/h 保留整数用于绘制，cx/cy 保留
+        # 浮点数用于预测，以免连续帧的半像素误差被累积成速度偏差。
         return {
             "x": int(obj.x),
             "y": int(obj.y),
@@ -140,10 +164,15 @@ class HybridBallTracker:
         返回:
             最佳结果字典；没有合格候选时返回 None。
         """
+        # 该方法只选择候选，不写入 self.last_result 或速度状态；
+        # 只有 process() 判定成功后调用 _commit()，才允许推进状态。
+        # 因此这里失败不会留下“半更新”的跟踪历史。
         if not objects:
             return None
 
         # 第一步：全部转成统一字典格式。
+        # YOLO 原始对象和模板匹配结果必须走同一字段契约，
+        # 后续位置、尺寸和速度逻辑才能共享。
         candidates = [self._object_to_result(obj, source) for obj in objects]
 
         # --- 冷启动分支：还没有跟踪历史 ---
@@ -215,6 +244,9 @@ class HybridBallTracker:
         延迟导入使本模块可在电脑上单独测试经典候选部分——
         模块顶层不依赖 maix 库，只有真正跑设备时才需要。
         """
+        # image2cv(copy=False) 返回的是借用缓冲；调用方只能在当前
+        # frame 仍有效且未被下一帧覆盖时使用 rgb/gray。本方法返回的
+        # gray 由 cvtColor 新建，但 rgb 仍可能引用原帧内存。
         from maix import image as maix_image
 
         # image2cv：MaixCAM 帧 -> OpenCV 数组。
@@ -237,6 +269,9 @@ class HybridBallTracker:
             gray:   当前帧灰度图。
             result: 成功检测的结果字典（含 x/y/w/h）。
         """
+        # 模板包含背景边缘的意图是提高区分度；template_ball_offset
+        # 保存“模板坐标 -> 钢珠框坐标”的固定变换。刷新模板时两者
+        # 必须成对更新，绝不能复用旧模板配新偏移。
         # 模板尺寸下限 8px：太小的模板匹配结果不可靠。
         box_width = max(8, int(result["w"]))
         box_height = max(8, int(result["h"]))
@@ -290,6 +325,10 @@ class HybridBallTracker:
             - result: 成功时为结果字典，失败时为 None；
             - score:  本次匹配得到的最高相似度（0~1），供调试显示。
         """
+        # 局部搜索近似 O(search_area * template_area)，全图搜索成本
+        # 显著更高，所以 process() 只低频调用 full_frame=True。
+        # 坐标换算顺序固定为：搜索子图位置 -> 加搜索窗口原点 ->
+        # 加模板内钢珠偏移 -> 得到全图框坐标。
         # 前置条件：模板、历史状态缺一不可，否则无从匹配。
         if (
             self.template is None
@@ -369,6 +408,9 @@ class HybridBallTracker:
         ball_y = match_y + offset_y
 
         # 构造与 YOLO 一致的结果字典。
+        # x/y/w/h 复用保存模板时记录的钢珠尺寸，不对匹配框重新估计
+        # 尺度；该实现没有多尺度搜索，因此模板本身不能长期代表目标
+        # 距离或尺寸发生明显变化后的外观。
         # score 映射到 [0.30, 0.95]：模板匹配的分不等于检测置信度，
         # 不能直接当 0~1 的检测分用，做一下保守的线性映射。
         result = {
@@ -406,6 +448,9 @@ class HybridBallTracker:
         返回:
             True = 通过纹理校验（可信）；False = 判定误匹配。
         """
+        # 51.0 和 138.0 是针对当前场景/图像格式使用的经验门槛，
+        # 不是设备无关的物理常数。调整它们时应同时统计钢珠真阳性、
+        # 黑色管口误匹配和不同曝光条件，而不能只看单个样例。
         # 裁出候选区域，并夹紧到画面内。
         x0 = max(0, int(result["x"]))
         y0 = max(0, int(result["y"]))
@@ -468,6 +513,9 @@ class HybridBallTracker:
             - corrected_rgb: 校正后的 RGB 图；
             - mean_level:    校正前的灰度均值（调试用）。
         """
+        # 输入 rgb 应为 RGB 顺序，输出也保持 RGB，避免送入 detector
+        # 时发生红蓝通道交换。gamma LUT 作用于三个通道，CLAHE 分支
+        # 只增强 LAB 的 L 通道，因此颜色信息不会被主动重新着色。
         # 灰度均值代表画面整体亮度。
         mean_level = float(cv2.mean(gray)[0])
 
@@ -515,6 +563,9 @@ class HybridBallTracker:
             - object_count: 本次原始候选框数量（调试显示用）；
             - mean_level:   校正前亮度均值（调试显示用）。
         """
+        # 这是补救路径而不是每帧主路径：它需要颜色转换、CLAHE/gamma、
+        # 再次 NPU 推理，开销明显高于原图 YOLO。调用频率由
+        # enhanced_retry_interval 控制，防止正常丢失帧中反复增强。
         from maix import image as maix_image
 
         # 第一步：亮度/对比度校正。
@@ -551,6 +602,9 @@ class HybridBallTracker:
             gray:              灰度图；仅在需要更新模板时传入（可为 None）。
             refresh_template:  是否强制刷新模板。
         """
+        # 这是跟踪状态的唯一成功出口：所有 Y/T/E/G 路径都必须经过
+        # 本方法，才能更新 last_result、last_seen_ms、速度和模板。
+        # 不在这里返回 result，结果字典的内容由产生它的路径负责正确。
         # --- 速度估计（一阶指数平滑） ---
         if self.last_result is not None and self.last_seen_ms is not None:
             # dt 下限 0.005s 防止除零/除极小数导致速度爆炸；
@@ -602,6 +656,11 @@ class HybridBallTracker:
                 brightness        校正前灰度均值（-1 表示未做增强）
                 source            本次结果来源（"Y"/"T"/"E"/"G"/"-"）
         """
+        # 每帧采用“先便宜、后昂贵；先局部、后全局”的短路策略：
+        # 任一级成功后立即返回，不继续运行后续补救，以控制最坏耗时。
+        # 未锁定时仍然会执行 YOLO，但模板/增强/全局路径只有在存在
+        # 足够历史状态时才可能真正找到目标。
+        # debug 是观测数据，不参与结果判定；不要依赖它做控制决策。
         self.frame_index += 1
 
         # 调试统计的初始值。
@@ -615,6 +674,7 @@ class HybridBallTracker:
         }
 
         # ================= 第一级：原图 YOLO（主路径） =================
+        # 该检测每帧必做，保证正常光照下始终有当前帧的语义检测结果。
         # 低门限多检，交给 _select_yolo 用时序信息挑最佳框。
         objects = self.detector.detect(
             frame,
@@ -648,6 +708,8 @@ class HybridBallTracker:
         rgb, gray = self._frame_to_rgb_and_gray(frame)
 
         # ---------- 第二级：局部模板跟踪（最便宜的补救） ----------
+        # 即使 missing_frames=1 也会尝试，优先用连续外观信息补一帧，
+        # 不让短暂的 YOLO 漏检直接进入更昂贵的增强检测。
         # 只在预测位置附近的小窗口里搜，开销小，几乎每帧都做。
         result, template_score = self._track_template(gray, now_ms)
         debug["template_score"] = template_score
@@ -675,6 +737,8 @@ class HybridBallTracker:
                 return result, debug
 
         # ---------- 第四级：全画面模板重定位（低频兜底） ----------
+        # 全图搜索只找“旧模板”，不搜索所有圆形目标；若目标外观已
+        # 明显变化，它可能失败并最终触发 reset，而不是错误地重新锁定。
         # 每丢 3 帧做一次。用于目标短暂离开局部窗口、
         # 但还没走远的场景（例如快速滚动又回来）。
         if (
@@ -703,4 +767,6 @@ class HybridBallTracker:
             self.template_ball_offset = None
 
         # 四级全部失败：本帧判定为"丢失"。
+        # 返回 None 不代表调用方必须停止系统；主循环仍应发送无效帧、
+        # 更新滤波器缺失状态并继续取下一帧。
         return None, debug

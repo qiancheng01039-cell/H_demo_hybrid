@@ -21,9 +21,19 @@ from ball_position import (
 )
 from hybrid_tracker import HybridBallTracker
 
+# 阅读顺序建议：
+#   1. 先看“模型与标定”，确认设备型号、输入分辨率和厘米轴；
+#   2. 再看 send_ball_result()，确认输出协议及主控接入点；
+#   3. 最后看主循环，沿着“取帧 -> 识别 -> 滤波 -> 换算 -> 绘图 -> 输出”
+#      的数据流阅读。
+# 本文件是应用装配层，不包含识别算法本身；识别决策全部由
+# HybridBallTracker 负责，坐标换算和输出滤波由 ball_position 负责。
+
 
 # ============================== 功能开关 ==============================
 # 这一组全局开关控制程序的可观察行为，改完重新上电即生效。
+# 这些值都是进程启动时读取的常量，运行中修改源码不会动态生效。
+# 所有耗时统计的单位均为毫秒，速度统一使用像素/秒，物理位置使用厘米。
 
 DEBUG_LOG = False     # True：往终端打印每帧的来源和耗时
 DRAW_DEBUG = True     # True：在画面上叠加调用数字（候选框数、模板分、耗时）
@@ -37,6 +47,8 @@ LENS_CORR_STRENGTH = 0.6  # 矫正强度，越大矫正越狠（0~1 常用范围
 # dual_buff 双缓冲会让"当前结果"实际滞后一帧，换更低延迟；
 # 代价是检测和采集无法流水线并行，吞吐略降。
 LOW_LATENCY_MODE = True
+# 本程序把“当前帧位置反馈是否新鲜”置于“理论最高吞吐”之前；
+# 若以后用于非实时离线分析，可另行评估开启双缓冲。
 
 
 # ============================== 模型与标定 ==============================
@@ -44,6 +56,8 @@ LOW_LATENCY_MODE = True
 # 两种设备用不同输入尺寸训练的模型（.mud 是 MaixCAM 的模型描述文件）：
 #   MaixCAM  为 480x160 输入；
 #   MaixCAM2 为 640x160 输入（NPU 更强，分辨率更高）。
+# 路径相对于 MaixVision 应用目录，而不是本源码文件的绝对路径；
+# 因此部署时必须保持 models/ 目录与 main.py 的相对结构不变。
 MAIXCAM_MODEL_PATH = (
     "models/yolo26_all_maixcam_yolo26_480_160/yolo26_all.mud"
 )
@@ -64,6 +78,9 @@ def model_path_for_device(device_name):
     异常:
         ValueError: 不认识的设备型号（防止在错误设备上加载错误模型）。
     """
+    # 该函数只负责“型号 -> 模型描述文件”的映射，不负责文件是否存在；
+    # 文件缺失或模型损坏会在 nn.YOLO26(...) 加载阶段暴露出来。
+    # 型号判断放在最前面，可避免未知设备静默使用不兼容的输入尺寸。
     # 统一小写并去掉首尾空格，容错处理大小写差异。
     normalized = device_name.strip().lower()
     if normalized == "maixcam2":
@@ -77,6 +94,8 @@ def model_path_for_device(device_name):
 # ---- 加载 YOLO26 检测器（NPU 推理）----
 # dual_buff：双缓冲模式。True 时采集与推理流水线并行（吞吐高但
 # 结果滞后一帧）；这里按 LOW_LATENCY_MODE 取反，优先低延迟。
+# detector 同时提供模型输入宽高和像素格式，摄像头必须按这里的
+# 输入契约初始化；更换模型后应同步确认训练输入尺寸和颜色顺序。
 detector = nn.YOLO26(
     model=model_path_for_device(sys.device_name()),
     dual_buff=not LOW_LATENCY_MODE,
@@ -91,6 +110,9 @@ FRAME_HEIGHT = detector.input_height()
 # 轴是画面水平中线：起点 (5, 高/2)，终点 (宽-5, 高/2)，
 # 对应物理 0.0cm ~ 25.0cm。钢珠像素位置垂直投影到这条轴上，
 # 再线性换算成厘米（见 ball_position.position_from_pixel）。
+# 坐标约定：x 向右、y 向下，原点位于画面左上角；ratio=0 对应
+# AXIS_START_CM，ratio=1 对应 AXIS_END_CM。ratio 不做 0~1 截断，
+# 所以目标投影到轴延长线时，厘米结果可能小于 0 或大于 25。
 AXIS_START_PX = (5, FRAME_HEIGHT // 2)
 AXIS_END_PX = (FRAME_WIDTH - 5, FRAME_HEIGHT // 2)
 AXIS_START_CM = 0.0
@@ -99,6 +121,7 @@ AXIS_END_CM = 25.0
 
 def debug_print(message):
     """受 DEBUG_LOG 开关控制的打印函数：关着时什么都不做。"""
+    # 调试打印会占用串口和 CPU 时间，默认关闭以减少主循环抖动。
     if DEBUG_LOG:
         print(message)
 
@@ -117,6 +140,9 @@ def send_ball_result(valid, position_cm, velocity_pixel_s, quality, now_ms):
         quality:          结果质量分（YOLO/模板的得分）。
         now_ms:           时间戳，方便主控排查时序问题。
     """
+    # 帧末的 '*' 是协议字段结束符，'\n' 是主控解析一行数据的边界；
+    # 两者都属于对外协议，不应在没有同步修改主控解析器时改变。
+    # 数值直接格式化为十进制 ASCII，便于 MCU 串口端用简单文本解析。
     if valid:
         # 位置保留 3 位小数，速度/质量保留 1~3 位，时间戳取整。
         payload = "$BALL,1,{:.3f},{:.1f},{:.3f},{}*\n".format(
@@ -130,6 +156,9 @@ def send_ball_result(valid, position_cm, velocity_pixel_s, quality, now_ms):
     # 初始化串口对象 serial 后，取消下一行注释：
     # serial.write_str(payload)
     # ==============================================================
+    # 串口所有权约定：main.py 只生成并发送一帧字符串，不负责主控
+    # 的超时、重试或控制闭环。若主控没有收到数据，应把
+    # PRINT_PROTOCOL 打开，先区分“视觉结果错误”和“通信链路错误”。
     # （预留的串口发送位置：本示例只生成 payload，不真正发出去；
     #   打开 PRINT_PROTOCOL 可先在终端验证帧格式是否正确。）
     if PRINT_PROTOCOL:
@@ -142,6 +171,8 @@ def draw_installation_axis(frame):
     仅供安装对位和调试观察：钢珠的黄色投影十字应该落在这条线上，
     线本身不限制识别范围。
     """
+    # 该函数只修改传入的显示帧，不改变检测坐标，也不参与厘米换算；
+    # 关闭可视化时可以跳过调用，识别结果不会因此变化。
     # 青色 (0, 220, 255)。
     axis_color = image.Color.from_rgb(0, 220, 255)
 
@@ -171,8 +202,11 @@ validate_calibration(
 )
 
 # ============================== 硬件与组件初始化 ==============================
+# 初始化顺序有意保持为“模型 -> 标定校验 -> 相机/显示 -> 跟踪/滤波”：
+# 先确定模型输入尺寸，再用该尺寸检查标定，最后创建依赖尺寸的组件。
 
 # 摄像头：分辨率 = 模型输入尺寸，像素格式跟随检测器要求。
+# 相机帧由 MaixPy 管理；主循环中的绘制会直接标注当前帧。
 cam = camera.Camera(FRAME_WIDTH, FRAME_HEIGHT, detector.input_format())
 
 # 显示器：MaixCAM 自带屏幕的输出端。
@@ -185,6 +219,8 @@ tracker = HybridBallTracker(detector, FRAME_WIDTH, FRAME_HEIGHT)
 position_filter = AdaptiveAlphaBetaFilter()
 
 # ---- WebRTC 远程图传（可选）----
+# WebRTC 只承担观察用途，不把远程画面作为识别输入；
+# 关闭 USE_WEBRTC 不会改变检测路径和 $BALL 输出协议。
 webrtc_server = None
 if USE_WEBRTC:
     from maix import webrtc
@@ -211,6 +247,7 @@ panel_color = image.Color.from_rgb(0, 0, 0)            # 顶部信息栏的黑�
 projection_color = image.Color.from_rgb(255, 220, 0)   # 轴投影点的黄色十字
 
 # 结果来源 → 检测框颜色，一眼看出当前是哪级策略在输出。
+# 颜色仅用于人工诊断，程序内部始终通过 source 的字母区分来源。
 source_colors = {
     "Y": image.COLOR_GREEN,                    # 原图 YOLO（主路径）
     "T": image.Color.from_rgb(255, 220, 0),    # 模板跟踪（黄）
@@ -219,6 +256,8 @@ source_colors = {
 }
 
 # 记录上一帧循环起点，用于计算整帧耗时和 FPS。
+# ticks_ms 适合测量设备运行时长；若系统时间发生跳变，代码会把
+# 非正的 loop_cost_ms 归零，避免 FPS 计算除零。
 last_loop_ms = time.ticks_ms()
 
 
@@ -230,11 +269,15 @@ while not app.need_exit():
     last_loop_ms = loop_start_ms
 
     # ---- 读一帧原始图像 ----
+    # 每轮只消费一帧，且在该帧上完成识别、标注和显示，
+    # 保证屏幕结果与 send_ball_result() 的输入来自同一时刻。
     frame = cam.read()
 
     # 可选：镜头畸变矫正（广角镜头画面边缘会弯曲，矫正后更准）。
     if LENS_CORR_ENABLE:
         frame = frame.lens_corr(strength=LENS_CORR_STRENGTH)
+        # 矫正发生在识别前，因此框坐标、标定轴和输出位置保持在
+        # 同一个“矫正后画面”坐标系中，不需再做反向映射。
 
     # ---- 混合检测/跟踪 ----
     # detect_cost_ms 只统计 tracker 内部耗时（含 NPU 推理），
@@ -243,6 +286,8 @@ while not app.need_exit():
     now_ms = time.ticks_ms()
     ball, debug = tracker.process(frame, now_ms)
     detect_cost_ms = time.ticks_ms() - detect_start_ms
+    # tracker.process() 是识别状态的唯一更新入口；它可能输出
+    # Y/T/E/G 四种来源，也可能返回 None。这里不再重复选择候选框。
 
     # ---- 叠加静态可视化元素 ----
     draw_installation_axis(frame)                       # 青色标定轴
@@ -252,12 +297,16 @@ while not app.need_exit():
         # ================== 检测到钢珠的分支 ==================
 
         # 1) 滤波：输入原始中心点，得到平滑后的坐标（同时内部更新速度）。
+        # 注意：滤波只平滑“中心点”，检测框宽高仍使用原始值，
+        # 因而画框与滤波十字可能有很小的视觉偏差，这是预期行为。
         filtered_x, filtered_y = position_filter.update(
             ball["cx"], ball["cy"], now_ms
         )
 
         # 2) 像素 → 厘米：把滤波后的坐标投影到标定轴并换算。
         # axis_ratio 是投影比例（0~1），_ 表示忽略垂直距离不接。
+        # 垂直距离不会改变一维位置输出；若以后需要检测安装偏移，
+        # 可以把当前被忽略的 distance 作为质量诊断量，而不是坐标修正量。
         position_cm, axis_ratio, _ = position_from_pixel(
             (filtered_x, filtered_y),
             AXIS_START_PX,
@@ -331,6 +380,8 @@ while not app.need_exit():
             )
 
         # 8) 组装并"发送"有效结果给主控。
+        # 输出位置来自滤波值，输出速度来自同一滤波器的 vx；
+        # 当前协议只发送一维位置，因此 vy 只用于内部平滑和诊断。
         send_ball_result(
             True,
             position_cm,
@@ -375,6 +426,7 @@ while not app.need_exit():
             )
 
         # 发送无效结果帧（主控据此知道"当前无目标"）。
+        # 即使丢失也按帧发送，避免主控把“无目标”误判成“视觉程序停止”。
         send_ball_result(False, 0.0, 0.0, 0.0, now_ms)
 
     # ---- 可选：右上角显示 FPS ----
@@ -404,4 +456,6 @@ while not app.need_exit():
     )
 
     # 把画好标注的这一帧送到屏幕显示（WebRTC 走的是另一条子码流）。
+    # 显示是主循环最后一步；若显示耗时增加，下一帧的 loop_cost_ms
+    # 会体现总循环开销，而 detect_cost_ms 仍只反映识别阶段。
     disp.show(frame)
